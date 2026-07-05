@@ -118,6 +118,9 @@ class BaseTpWorker(ABC):
                 recv_req.world_size,
                 recv_req.group_name,
                 recv_req.backend,
+                transport=getattr(recv_req, "transport", "nccl"),
+                num_slots=getattr(recv_req, "num_slots", 0),
+                slot_bytes=getattr(recv_req, "slot_bytes", 0),
             )
         else:
             success, message = self.model_runner.init_weights_update_group(
@@ -190,6 +193,7 @@ class BaseTpWorker(ABC):
                 recv_req.shapes,
                 recv_req.group_name,
                 recv_req.load_format,
+                slot=getattr(recv_req, "slot", -1),
             )
         else:
             success, message = self.model_runner.update_weights_from_distributed(

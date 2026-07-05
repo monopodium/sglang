@@ -687,6 +687,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self._weights_send_group = {}
         self._relay_weight_dist_lock: threading.Lock | None = None
         self._relay_weight_loader: _RelayWeightUpdateLoader | None = None
+        # For the sendrecv_broadcast_uccl transfer mode: group_name -> UcclRelayReceiver
+        self._uccl_relay: dict = {}
 
         if not hasattr(self, "hisparse_coordinator"):
             self.hisparse_coordinator = None
@@ -2224,15 +2226,41 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         world_size,
         group_name,
         backend="nccl",
+        transport="nccl",
+        num_slots=0,
+        slot_bytes=0,
     ):
-        """Initialize the trainer-to-relay process group on TP0 only."""
-        assert (
-            torch.distributed.is_initialized()
-        ), "Default torch process group must be initialized"
+        """Initialize the trainer-to-relay transport on TP0 only.
+
+        ``transport="nccl"`` builds the classic 2-rank NCCL group. ``transport="uccl"``
+        instead stands up a uccl-p2p RDMA-write receiver (endpoint + pre-registered,
+        pre-advertised arena) and returns the bootstrap metadata smuggled in the message.
+        """
         assert group_name != "", "Group name cannot be empty"
 
         if self.tp_rank != 0:
             return True, "Skipped custom process group on non-participant TP rank."
+
+        if transport == "uccl":
+            from sglang.srt.weight_sync.uccl_relay import UcclRelayReceiver
+
+            try:
+                if group_name in self._uccl_relay:
+                    self._uccl_relay.pop(group_name).close()
+                receiver = UcclRelayReceiver(
+                    device=self.device, gpu_idx=torch.cuda.current_device()
+                )
+                message = receiver.setup(num_slots=num_slots, slot_bytes=slot_bytes)
+                self._uccl_relay[group_name] = receiver
+                return True, message
+            except Exception as e:  # noqa: BLE001
+                message = f"Failed to initialize uccl relay receiver: {e}."
+                logger.error(message)
+                return False, message
+
+        assert (
+            torch.distributed.is_initialized()
+        ), "Default torch process group must be initialized"
 
         rank = rank_offset
         logger.info(
@@ -2275,6 +2303,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     True,
                     "No relay custom process group to destroy on non-participant TP rank.",
                 )
+            if group_name in self._uccl_relay:
+                self._uccl_relay.pop(group_name).close()
+                return True, "Succeeded to destroy uccl relay receiver."
             if group_name not in self._model_update_group:
                 return False, "The relay group to be destroyed does not exist."
             pg = self._model_update_group.pop(group_name)
@@ -2345,7 +2376,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             return False, error_msg
 
     def update_relay_weights_from_distributed(
-        self, names, dtypes, shapes, group_name, load_format: Optional[str] = None
+        self, names, dtypes, shapes, group_name, load_format: Optional[str] = None, slot: int = -1
     ):
         total_bytes = 0
         weight_specs = []
@@ -2362,11 +2393,38 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
         reserved_pending_bytes = False
         try:
-            if load_format not in (None, "flattened_bucket"):
+            if load_format not in (None, "flattened_bucket", "flattened_bucket_uccl"):
                 raise NotImplementedError(f"Unknown load_format={load_format}")
 
             relay_weight_loader = self._get_relay_weight_loader()
             is_receiver = self.tp_rank == 0
+
+            # uccl-p2p RDMA-write path: the trainer has already written the flattened
+            # bucket into arena[slot] (and only sent this RPC after its poll_async
+            # confirmed the write). Copy it out (freeing the slot) and enqueue — the
+            # downstream loader path is identical to the NCCL irecv path below.
+            if load_format == "flattened_bucket_uccl":
+                relay_weight_loader.reserve(total_bytes)
+                reserved_pending_bytes = True
+                if is_receiver:
+                    receiver = self._uccl_relay.get(group_name)
+                    if receiver is None:
+                        message = (
+                            f"uccl relay group {group_name} not initialized; "
+                            "call init_relay_weights_update_group(transport='uccl') first."
+                        )
+                        logger.error(message)
+                        relay_weight_loader.release(total_bytes)
+                        return False, message
+                    recv_buf = receiver.copy_out_slot(slot, total_bytes)
+                else:
+                    recv_buf = torch.empty(total_bytes, dtype=torch.uint8, device=self.device)
+                weights = self._reconstruct_flattened_weight_specs(
+                    flattened_tensor=recv_buf, weight_specs=weight_specs
+                )
+                relay_weight_loader.enqueue(weights, total_bytes)
+                reserved_pending_bytes = False
+                return True, "Succeeded to receive relay parameter over uccl and queue load."
             send_group = None
             if is_receiver:
                 if group_name not in self._model_update_group:

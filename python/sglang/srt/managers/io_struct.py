@@ -1478,6 +1478,8 @@ class UpdateRelayWeightsFromDistributedReqInput(BaseReq):
     abort_all_requests: bool = False
     # Optional format specification for loading
     load_format: Optional[str] = None
+    # uccl-only: which pre-advertised relay arena slot the trainer wrote this bucket into.
+    slot: int = -1
 
 
 @dataclass
@@ -1632,7 +1634,11 @@ class InitWeightsUpdateGroupReqOutput(BaseReq):
 
 @dataclass
 class InitRelayWeightsUpdateGroupReqInput(InitWeightsUpdateGroupReqInput):
-    pass
+    # Transport for the trainer->relay hop: "nccl" (default) or "uccl" (p2p RDMA write).
+    transport: str = "nccl"
+    # uccl-only: number of pre-registered/advertised arena slots and per-slot byte size.
+    num_slots: int = 0
+    slot_bytes: int = 0
 
 
 @dataclass
