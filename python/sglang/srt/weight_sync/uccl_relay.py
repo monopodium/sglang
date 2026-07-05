@@ -30,14 +30,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# Ring depth and per-slot size are intentionally small, tunable constants. The
-# writer gates K-deep on the receive refs so a slot is never overwritten before
-# this side has copied it out.
-DEFAULT_NUM_SLOTS = 2
-# Per-slot headroom multiplier over --update-weight-buffer-size, to absorb a single
-# oversized tensor (e.g. an 8B embedding ~1.24 GB > a 1 GB bucket cap) and any HF
-# conversion overspill.
-DEFAULT_SLOT_SIZE_MULT = 2
+# The trainer decides num_slots / slot_bytes and passes them to setup(); these are only
+# documentation defaults. v2 uses 4 slots so the writer's slot-gating is a steady-state
+# no-op (the relay stays several buckets ahead).
+DEFAULT_NUM_SLOTS = 4
 
 
 def _b64e(raw: bytes) -> str:
