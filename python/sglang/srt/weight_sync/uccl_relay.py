@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import threading
 from typing import List, Optional
 
@@ -62,6 +63,15 @@ class UcclRelayReceiver:
         self.fifo_blobs: List[bytes] = []
         self._accept_thread: Optional[threading.Thread] = None
         self._accept_error: Optional[str] = None
+        # Compression (1b overlap): the trainer fires the completion RPC without waiting for
+        # the receiver's async decompress, so copy_out must itself wait until this bucket's
+        # decompress kernel has finished. Decompresses complete in order, so we wait for the
+        # process-wide decompress-done count to pass this receiver's monotonic read sequence.
+        self._compress = os.environ.get("UCCL_P2P_COMPRESS_STRATEGY", "none") in (
+            "split",
+            "split_only",
+        )
+        self._read_seq = 0
 
     def setup(self, num_slots: int, slot_bytes: int) -> str:
         """Create the endpoint + arena and return a ``UCCLMETA:<b64>`` message token.
@@ -78,13 +88,18 @@ class UcclRelayReceiver:
         self.ep = p2p.Endpoint(self.gpu_idx)
         meta = self.ep.get_metadata()
 
+        # When compression is on (trainer + relay share UCCL_P2P_COMPRESS_STRATEGY via the Ray
+        # runtime env), tag the arena MR bf16 so the DietGPU float codec decompresses into it.
+        compress = os.environ.get("UCCL_P2P_COMPRESS_STRATEGY", "none") in ("split", "split_only")
+        float_type = p2p.FloatType.kBFloat16 if compress else p2p.FloatType.kUndefined
+
         # Pre-register the arena and advertise every slot exactly once.
         self.arena = []
         self.mr_ids = []
         self.fifo_blobs = []
         for slot in range(num_slots):
             buf = torch.empty(slot_bytes, dtype=torch.uint8, device=self.device)
-            ok, mr_id = self.ep.reg(buf.data_ptr(), slot_bytes)
+            ok, mr_id = self.ep.reg(buf.data_ptr(), slot_bytes, float_type)
             if not ok:
                 raise RuntimeError(f"uccl relay: reg() failed for slot {slot}")
             ok, fifo_blob = self.ep.advertise(mr_id, buf.data_ptr(), slot_bytes)
@@ -149,9 +164,30 @@ class UcclRelayReceiver:
                 f"uccl relay: bucket {total_bytes} B exceeds slot size {self.slot_bytes} B; "
                 "increase --update-weight-buffer-size headroom or slot count."
             )
-        # The RDMA write into arena[slot] is guaranteed complete before this RPC was
-        # sent (writer only signals after poll_async). Sync so the NIC's GPUDirect
-        # writes are visible to the copy kernel, then copy out.
+        if self._compress:
+            # Overlap (1b): the trainer did NOT wait for decompress before the RPC, so wait
+            # here until this bucket's decompress kernel has completed. Buckets decompress in
+            # order, so the N-th copy_out waits for the count to exceed its read sequence.
+            import time as _time
+
+            self._read_seq += 1
+            deadline = None
+            while self.ep.poll_decompress_done() < self._read_seq:
+                # Yield the GIL each iteration: a busy Python spin here would starve the
+                # relay's other threads (async loader, and the tokenizer manager that times
+                # pause->continue), inflating the measured stall. sleep(0) hands off the GIL;
+                # the decompress is ~2 ms so a handful of hand-offs suffice.
+                _time.sleep(0)
+                if deadline is None:
+                    deadline = _time.perf_counter() + 60.0
+                elif _time.perf_counter() > deadline:
+                    raise RuntimeError(
+                        f"uccl relay: decompress-done wait timed out "
+                        f"(want {self._read_seq}, have {self.ep.poll_decompress_done()})"
+                    )
+        # Sync so the NIC's GPUDirect writes / decompress kernel are visible to the copy
+        # kernel, then copy out. (Non-compressed path: the RDMA write is already complete
+        # because the writer only sends the RPC after poll_async.)
         torch.get_device_module(self.device).synchronize()
         recv_buf = torch.empty(total_bytes, dtype=torch.uint8, device=self.device)
         recv_buf.copy_(self.arena[slot][:total_bytes])
