@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
+import bisect
 import enum
 import importlib
 import importlib.util
@@ -163,6 +165,48 @@ def register_memory_region_nixl(model, nixl_agent, gpu_id):
         [(address, size, gpu_id, "") for address, size in weight_blocks], "VRAM"
     )
     return weight_mr_dict, registration
+
+
+def register_memory_region_uccl(model, endpoint):
+    """Registers the weights' memory blocks with the UCCL-P2P `endpoint` and advertises every weight as an RDMA
+    write target.
+
+    Returns the weight table, each weight's 64-byte UCCL write descriptor (base64), each weight's dtype (the peer
+    picks the lossless codec by it), and the registered mr ids, which must stay registered while peers write.
+    """
+    weight_mr_dict, weight_blocks = _collect_weight_blocks(model)
+    blocks = []  # (start, size, mr_id), sorted by start
+    for address, size in sorted(weight_blocks):
+        ok, mr_id = endpoint.reg(address, size)
+        if not ok:
+            raise RuntimeError(f"UCCL could not register the weight block at {address:#x} ({size} bytes)")
+        blocks.append((address, size, mr_id))
+    block_starts = [start for start, _, _ in blocks]
+    mr_ids = [mr_id for _, _, mr_id in blocks]
+
+    descriptors, dtypes = {}, {}
+    for name, weight in model.named_parameters():
+        address, numel, element_size = weight_mr_dict[name]
+        nbytes = numel * element_size
+        dtypes[name] = str(weight.dtype).removeprefix("torch.")
+        if nbytes == 0:
+            continue
+        if nbytes >= 1 << 32:
+            raise ValueError(f"{name} is {nbytes} bytes; a UCCL write descriptor covers < 4 GiB")
+        index = bisect.bisect_right(block_starts, address) - 1
+        if index >= 0 and address + nbytes <= blocks[index][0] + blocks[index][1]:
+            mr_id = blocks[index][2]
+        else:
+            # not inside a caching-allocator block (e.g. allocated outside torch's allocator)
+            ok, mr_id = endpoint.reg(address, nbytes)
+            if not ok:
+                raise RuntimeError(f"UCCL could not register {name} at {address:#x} ({nbytes} bytes)")
+            mr_ids.append(mr_id)
+        ok, blob = endpoint.advertise(mr_id, address, nbytes)
+        if not ok:
+            raise RuntimeError(f"UCCL could not advertise {name}")
+        descriptors[name] = base64.b64encode(bytes(blob)).decode("ascii")
+    return weight_mr_dict, descriptors, dtypes, mr_ids
 
 
 def _collect_weight_blocks(model):

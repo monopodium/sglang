@@ -264,6 +264,9 @@ def handle_load_format(server_args: Any):
     if cfg.remote_instance_weight_loader_start_seed_via_nixl:
         _assert_nixl_seed_usable(cfg)
 
+    if cfg.remote_instance_weight_loader_start_seed_via_uccl:
+        _assert_uccl_seed_usable(cfg)
+
     # "ipc_cache" is an internal-only load format: ModelRunner sets it
     # automatically when the weight cache is enabled, and it is not a public
     # --load-format choice. Setting it directly is always wrong (no daemon is
@@ -325,6 +328,27 @@ def _assert_nixl_seed_usable(cfg: Any) -> None:
         raise ValueError(
             "--remote-instance-weight-loader-start-seed-via-nixl cannot run with --enable-memory-saver: "
             "the memory saver releases the weight memory NIXL registered"
+        )
+
+
+def _assert_uccl_seed_usable(cfg: Any) -> None:
+    if (
+        cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
+        or cfg.remote_instance_weight_loader_start_seed_via_nixl
+    ):
+        raise ValueError(
+            "--remote-instance-weight-loader-start-seed-via-uccl publishes the weights for UCCL only; do not combine "
+            "it with --remote-instance-weight-loader-start-seed-via-transfer-engine or -via-nixl"
+        )
+    if importlib.util.find_spec("uccl") is None:
+        raise ValueError(
+            "--remote-instance-weight-loader-start-seed-via-uccl needs the uccl package (pip install uccl, or build "
+            "uccl/p2p with USE_DIETGPU=1 for LZip-P2P compression)"
+        )
+    if cfg.enable_memory_saver:
+        raise ValueError(
+            "--remote-instance-weight-loader-start-seed-via-uccl cannot run with --enable-memory-saver: "
+            "the memory saver releases the weight memory UCCL registered"
         )
 
 

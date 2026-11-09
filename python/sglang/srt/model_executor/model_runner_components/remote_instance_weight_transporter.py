@@ -14,6 +14,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     register_memory_region,
     register_memory_region_nixl,
+    register_memory_region_uccl,
 )
 from sglang.srt.runtime_context import (
     get_model,
@@ -39,6 +40,8 @@ class RemoteInstanceWeightTransporter:
     weight_info: Optional[dict[str, tuple[int, int, int]]] = None
     parallelism_config: Optional[RankParallelismConfig] = None
     _nixl_registration: Optional[Any] = None
+    uccl_endpoint: Optional[Any] = None
+    _uccl_mr_ids: Optional[list[int]] = None
 
     @property
     def model(self) -> torch.nn.Module:
@@ -50,6 +53,19 @@ class RemoteInstanceWeightTransporter:
             self._init_mooncake_engine()
         if get_model().remote_instance_weight_loader_start_seed_via_nixl:
             self._init_nixl_agent()
+        if get_model().remote_instance_weight_loader_start_seed_via_uccl:
+            self._init_uccl_endpoint()
+
+    def _init_uccl_endpoint(self) -> None:
+        # torch must be imported before uccl.p2p (required on ROCm)
+        from uccl import p2p
+
+        # Peers connect to this endpoint; the passive accept thread takes their connections, and UCCL's receiver
+        # thread decompresses compressed writes (UCCL_P2P_COMPRESS_STRATEGY=split_only) into the weights.
+        endpoint = p2p.Endpoint(self.gpu_id)
+        if not endpoint.start_passive_accept():
+            raise RuntimeError("UCCL could not start its passive accept thread")
+        self.uccl_endpoint = endpoint
 
     def _init_nixl_agent(self) -> None:
         from nixl._api import nixl_agent, nixl_agent_config
@@ -99,13 +115,18 @@ class RemoteInstanceWeightTransporter:
             (
                 remote_instance_transfer_engine_enabled()
                 or get_model().remote_instance_weight_loader_start_seed_via_nixl
+                or get_model().remote_instance_weight_loader_start_seed_via_uccl
             )
             # ModelExpress owns TransferEngine memory registration and metadata
             # publishing for backend=modelexpress. Re-registering here would
             # overlap the same weight buffers.
             and get_model().remote_instance_weight_loader_backend
             != RemoteInstanceWeightLoaderBackend.MODELEXPRESS
-            and (self.engine is not None or self.nixl_agent is not None)
+            and (
+                self.engine is not None
+                or self.nixl_agent is not None
+                or self.uccl_endpoint is not None
+            )
             and self.weight_info is None
         ):
             # Register memory and upstream the transfer engine info to the bootstrap server
@@ -123,6 +144,23 @@ class RemoteInstanceWeightTransporter:
 
     def _register_weights_for_peer_writes(self) -> dict:
         """Registers the weights with this runner's transport; returns what a peer needs to write them."""
+        if self.uccl_endpoint is not None:
+            (
+                self.weight_info,
+                descriptors,
+                dtypes,
+                self._uccl_mr_ids,
+            ) = register_memory_region_uccl(self.model, self.uccl_endpoint)
+            return {
+                "transport": "uccl",
+                "endpoint_metadata": base64.b64encode(
+                    bytes(self.uccl_endpoint.get_metadata())
+                ).decode("ascii"),
+                "gpu_id": self.gpu_id,
+                "weights_info_dict": self.weight_info,
+                "weight_descriptors": descriptors,
+                "weight_dtypes": dtypes,
+            }
         if self.nixl_agent is not None:
             self.weight_info, self._nixl_registration = register_memory_region_nixl(
                 self.model, self.nixl_agent, self.gpu_id

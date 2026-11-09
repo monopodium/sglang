@@ -341,6 +341,10 @@ class Model(msgspec.Struct):
         bool,
         "Start seed server via NIXL for remote instance weight loader: each runner publishes a NIXL agent that peers write its weights through.",
     ] = False
+    remote_instance_weight_loader_start_seed_via_uccl: A[
+        bool,
+        "Start seed server via UCCL-P2P for remote instance weight loader: each runner publishes a UCCL endpoint and per-weight RDMA write descriptors that peers write its weights through. With UCCL_P2P_COMPRESS_STRATEGY=split_only (LZip-P2P) writes are losslessly compressed on the wire and decompressed into the weights by UCCL.",
+    ] = False
     enable_engine_info_bootstrap: A[
         bool,
         "Start the EngineInfoBootstrapServer and register per-rank parallelism config, without the mooncake/verbs P2P transfer-engine seeding.",
